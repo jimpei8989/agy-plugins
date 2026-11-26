@@ -1,0 +1,12 @@
+{
+  "name": "agy-crontabs",
+  "displayName": "Crontabs",
+  "version": "1.0.0",
+  "description": "Multi-workspace crontab automation daemon and Web UI for Antigravity App, supporting Markdown prompts, lightweight conversation reuse, and native workspace .agents customizations.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Register this workspace in agy-crontabs and set up a weekday morning cron job",
+    "Add a lightweight hourly check to crontab.json that reuses the same conversation",
+    "List my scheduled cron jobs across workspaces and open the Crontabs panel"
+  ]
+}

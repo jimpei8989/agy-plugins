@@ -1,0 +1,35 @@
+{
+  "command": "python3",
+  "args": ["-B", "-u", "-m", "agy_crontabs"],
+  "env": {
+    "PYTHONDONTWRITEBYTECODE": "1"
+  },
+  "restart_policy": "always",
+  "display_name": "Crontabs",
+  "description": "Multi-workspace cron scheduler daemon and Web UI running on the Antigravity App backend.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "workspace_uris": [],
+    "access_grants": [],
+    "allows_user_interactions": false
+  },
+  "sandbox": {
+    "disable_sandbox": true
+  },
+  "ui_config": {
+    "display_name": "Crontabs",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_SIDEBAR",
+        "title": "Crontabs",
+        "title_bar_style": "SIDECAR_UI_TITLE_BAR_STYLE_HIDDEN"
+      },
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Crontabs"
+      }
+    ]
+  }
+}

@@ -2,6 +2,12 @@
 
 A collection of custom Google Antigravity (`agy`) plugins, installed locally by symlinking into `~/.gemini/config/`.
 
+## Plugins
+
+| Plugin | Description |
+| :--- | :--- |
+| [`agy-crontabs`](./agy-crontabs/) | Multi-workspace crontab automation daemon sidecar and Web UI for the Antigravity App, supporting Markdown prompts (`instruction_md`), lightweight conversation reuse, and native workspace `.agents/` inheritance. |
+
 ## Layout
 
 Each plugin lives in its own top-level directory containing a `plugin.json` manifest along with user and design documentation:
