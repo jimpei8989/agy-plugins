@@ -152,6 +152,10 @@ def _build_continuation_prompt(
 def _handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("continuationActive"):
         return {}
+    # Wait until background subagents (e.g., Gmail Triage Runner) have finished
+    # before consuming the session and evaluating the summary window.
+    if payload.get("fullyIdle") is False:
+        return {}
     term_reason = str(payload.get("terminationReason") or "")
     if term_reason and term_reason != "NO_TOOL_CALL":
         return {}

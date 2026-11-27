@@ -298,8 +298,12 @@ class AgentApiRunner:
         tags: list[str],
         model: str | None = None,
     ) -> str:
-        """Start a workspace-bound conversation via ConversationService or agentapi CLI."""
-        # Prefer agentapi new-conversation with ANTIGRAVITY_PROJECT_ID first, or ConversationService RPC
+        """Start a workspace-bound conversation via ConversationService or agentapi CLI.
+
+        Never falls through to `agentapi new-conversation` after an HTTP 200
+        `CreateConversation` response so a parse mismatch can never launch a
+        duplicate worker conversation.
+        """
         if self.ls_address and self.csrf_token:
             body: dict[str, Any] = {
                 "projectId": project_id,
@@ -309,18 +313,25 @@ class AgentApiRunner:
             }
             if model:
                 body["model"] = model
-            try:
-                status, payload = await self.rpc(CONV_SERVICE, "CreateConversation", body)
-                if status == 200 and isinstance(payload, dict):
-                    cid = (
-                        payload.get("conversationId")
-                        or payload.get("id")
-                        or self._deep_get(payload, "conversationId")
-                    )
-                    if cid:
-                        return str(cid)
-            except Exception:
-                pass
+            status, payload = await self.rpc(CONV_SERVICE, "CreateConversation", body)
+            if status == 200 and isinstance(payload, dict):
+                conv = payload.get("conversation")
+                conv_dict = conv if isinstance(conv, dict) else {}
+                cid = (
+                    conv_dict.get("id")
+                    or conv_dict.get("conversationId")
+                    or payload.get("conversationId")
+                    or payload.get("id")
+                    or self._deep_get(payload, "conversationId")
+                    or self._deep_get(payload, "id")
+                )
+                if cid:
+                    return str(cid)
+                raise RuntimeError(
+                    "CreateConversation returned HTTP 200 but conversation ID could not be parsed "
+                    f"(refusing to launch duplicate fallback): {json.dumps(payload)[:300]}"
+                )
+            # Only fall back to agentapi CLI when CreateConversation did NOT succeed.
 
         # Fallback to agentapi CLI
         args = ["new-conversation", f"--title={title}"]

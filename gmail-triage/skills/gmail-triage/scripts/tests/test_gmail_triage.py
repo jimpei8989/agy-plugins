@@ -30,14 +30,19 @@ from config import (
 )
 from logger import (
     RunLogData,
+    claim_in_flight,
     compute_latest_schedule_slot,
     evaluate_summary_due,
+    load_in_flight,
     load_state,
     log_path_for,
+    release_in_flight,
     save_state,
     write_run_log,
 )
+from agentapi_runner import AgentApiRunner
 from matcher import evaluate_message, parse_gmail_message, pattern_matches
+import asyncio
 import summary_hook
 
 
@@ -289,13 +294,26 @@ class TestSummaryHook(unittest.TestCase):
                 )
                 self.assertEqual(out_loop, {})
 
-                # 4. Stop with continuationActive=False triggers continuation
+                # 3b. Stop with fullyIdle=False must wait and NOT consume the session
+                out_busy = summary_hook.handle_payload(
+                    {
+                        "hookEventName": "Stop",
+                        "conversationId": "cron-conv-1",
+                        "terminationReason": "NO_TOOL_CALL",
+                        "continuationActive": False,
+                        "fullyIdle": False,
+                    }
+                )
+                self.assertEqual(out_busy, {})
+
+                # 4. Stop with continuationActive=False and fullyIdle=True triggers continuation
                 out_due = summary_hook.handle_payload(
                     {
                         "hookEventName": "Stop",
                         "conversationId": "cron-conv-1",
                         "terminationReason": "NO_TOOL_CALL",
                         "continuationActive": False,
+                        "fullyIdle": True,
                     }
                 )
                 self.assertEqual(out_due.get("decision"), "continue")
@@ -309,6 +327,7 @@ class TestSummaryHook(unittest.TestCase):
                         "conversationId": "cron-conv-1",
                         "terminationReason": "NO_TOOL_CALL",
                         "continuationActive": False,
+                        "fullyIdle": True,
                     }
                 )
                 self.assertEqual(out_second, {})
@@ -317,6 +336,78 @@ class TestSummaryHook(unittest.TestCase):
                     os.environ.pop("PLUGIN_DATA", None)
                 else:
                     os.environ["PLUGIN_DATA"] = old_pd
+
+
+class TestConcurrencyAndDuplicateProtection(unittest.TestCase):
+    def test_in_flight_leases_prevent_overlap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            claimed1, skipped1 = claim_in_flight(
+                root, ["m1::r1", "m2::r1"], run_id="run-A", ttl_seconds=300, now_epoch=1000.0
+            )
+            self.assertEqual(claimed1, ["m1::r1", "m2::r1"])
+            self.assertEqual(skipped1, [])
+
+            # Overlapping run cannot claim m1::r1 while lease is active
+            claimed2, skipped2 = claim_in_flight(
+                root, ["m1::r1", "m3::r1"], run_id="run-B", ttl_seconds=300, now_epoch=1050.0
+            )
+            self.assertEqual(claimed2, ["m3::r1"])
+            self.assertEqual(skipped2, ["m1::r1"])
+
+            # Releasing run-A frees m1::r1 and m2::r1 without touching run-B's m3::r1
+            release_in_flight(root, ["m1::r1", "m2::r1", "m3::r1"], run_id="run-A", now_epoch=1060.0)
+            active = load_in_flight(root, now_epoch=1060.0)
+            self.assertEqual(list(active.keys()), ["m3::r1"])
+
+            # Expired leases are pruned automatically
+            self.assertEqual(load_in_flight(root, now_epoch=2000.0), {})
+
+    def test_create_conversation_parses_nested_id_without_duplicate_fallback(self) -> None:
+        runner = AgentApiRunner(ls_address="127.0.0.1:9999", csrf_token="tok")
+        fallback_called = False
+
+        async def fake_rpc(service, method, body):
+            return 200, {"conversation": {"id": "07418e1d-64c3-4e15-b50d-299132199714"}}
+
+        async def fake_exec(args, *, project_id=None, timeout=120.0):
+            nonlocal fallback_called
+            fallback_called = True
+            return 0, "3cfe3f47-7e54-4eeb-9b3b-94abfa3e9ec1", ""
+
+        runner.rpc = fake_rpc  # type: ignore[method-assign]
+        runner.exec_agentapi = fake_exec  # type: ignore[method-assign]
+
+        cid = asyncio.run(
+            runner.launch_conversation(
+                project_id="proj-1", title="t", prompt="p", tags=["gmail-triage"]
+            )
+        )
+        self.assertEqual(cid, "07418e1d-64c3-4e15-b50d-299132199714")
+        self.assertFalse(fallback_called)
+
+    def test_create_conversation_http_200_unparseable_refuses_duplicate_fallback(self) -> None:
+        runner = AgentApiRunner(ls_address="127.0.0.1:9999", csrf_token="tok")
+        fallback_called = False
+
+        async def fake_rpc(service, method, body):
+            return 200, {"unexpected": "shape"}
+
+        async def fake_exec(args, *, project_id=None, timeout=120.0):
+            nonlocal fallback_called
+            fallback_called = True
+            return 0, "3cfe3f47-7e54-4eeb-9b3b-94abfa3e9ec1", ""
+
+        runner.rpc = fake_rpc  # type: ignore[method-assign]
+        runner.exec_agentapi = fake_exec  # type: ignore[method-assign]
+
+        with self.assertRaises(RuntimeError):
+            asyncio.run(
+                runner.launch_conversation(
+                    project_id="proj-1", title="t", prompt="p", tags=["gmail-triage"]
+                )
+            )
+        self.assertFalse(fallback_called)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gmail Triage Engine CLI — deterministic matching + workspace-aware agentapi execution."""
+"""Gmail Triage Engine CLI — deterministic matching + Layer-3 subagent / agentapi execution."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import argparse
 import asyncio
 import datetime
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -17,7 +16,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from agentapi_runner import AgentApiRunner, WorkerResult
+from agentapi_runner import AgentApiRunner, WorkerResult, build_worker_prompt
 from config import (
     DEFAULT_TIMEZONE,
     TriageConfig,
@@ -33,10 +32,12 @@ from gmail_client import GmailClient
 from logger import (
     RunLogData,
     TriagedItemRecord,
+    claim_in_flight,
     compute_next_schedule_slot,
     evaluate_summary_due,
     load_failures,
     load_state,
+    release_in_flight,
     save_failures,
     save_state,
     state_dir,
@@ -91,6 +92,52 @@ def _apply_post_actions(
         gmail.archive_message(msg_id)
         applied.append("archived")
     return applied
+
+
+def _lease_key(msg_id: str, rule_id: str) -> str:
+    return f"{msg_id}::{rule_id}"
+
+
+def _read_result_file(result_file: Path, conversation_id: str | None = None) -> WorkerResult:
+    if result_file.is_file():
+        try:
+            raw = json.loads(result_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                st = str(raw.get("status") or "success").strip().lower()
+                if st not in ("success", "failed"):
+                    st = "success"
+                actions = [str(a) for a in (raw.get("actions") or []) if str(a).strip()]
+                return WorkerResult(
+                    status=st,
+                    summary=str(raw.get("summary") or "Completed.").strip(),
+                    actions=actions,
+                    follow_up_needed=bool(raw.get("follow_up_needed", False)),
+                    conversation_id=conversation_id,
+                    error=str(raw.get("error") or ""),
+                )
+        except Exception as exc:
+            return WorkerResult(
+                status="failed",
+                summary=f"Worker wrote malformed result JSON: {exc}",
+                conversation_id=conversation_id,
+                error=str(exc),
+            )
+
+    if conversation_id:
+        fallback_text = AgentApiRunner._read_transcript_fallback(conversation_id)
+        if fallback_text:
+            return WorkerResult(
+                status="success",
+                summary=fallback_text[:600],
+                conversation_id=conversation_id,
+            )
+
+    return WorkerResult(
+        status="failed",
+        summary="Worker finished without writing a result file.",
+        conversation_id=conversation_id,
+        error="missing worker result",
+    )
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -326,7 +373,12 @@ def cmd_test_rule(args: argparse.Namespace) -> int:
     return 0
 
 
-async def _run_triage_async(args: argparse.Namespace) -> int:
+def cmd_prepare(args: argparse.Namespace) -> int:
+    """Layer-3 Step 1: match untriaged emails in code and prepare subagent prompt files.
+
+    When 0 emails match (or `--dry-run`), immediately writes the per-run Markdown
+    log and returns `needs_finalize: false` so empty ticks complete in one command.
+    """
     root = resolve_triage_root(args.root)
     cfg, errors = validate_config(root)
     if errors or cfg is None:
@@ -337,7 +389,9 @@ async def _run_triage_async(args: argparse.Namespace) -> int:
     tz = ZoneInfo(cfg.summary.timezone)
     started_at = datetime.datetime.now(tz)
     run_id = started_at.strftime("%Y-%m-%d_%H-%M-%S")
-    workspace_dir = Path(args.workspace).expanduser().resolve() if args.workspace else Path.cwd().resolve()
+    workspace_dir = (
+        Path(args.workspace).expanduser().resolve() if args.workspace else Path.cwd().resolve()
+    )
 
     lookback_str = args.lookback or cfg.lookback
     max_results = args.max or cfg.max_messages_per_run
@@ -345,10 +399,420 @@ async def _run_triage_async(args: argparse.Namespace) -> int:
     st = load_state(root)
     failures = load_failures(root)
 
-    # Ensure baseline summary slot is initialized on first run
     evaluate_summary_due(cfg, st, now=started_at, init_baseline_if_missing=True)
 
-    # Ensure agy-triaged label exists ahead of live runs
+    triaged_lid: str | None = None
+    if not args.dry_run:
+        triaged_lid = gmail.ensure_label(cfg.triaged_label)
+        st["triaged_label_id"] = triaged_lid
+
+    enabled_rules = [r for r in cfg.rules if r.enabled]
+    messages, _, _, window_label = _fetch_candidate_messages(
+        gmail,
+        cfg,
+        lookback_str=lookback_str,
+        max_results=max_results,
+        include_triaged=False,
+    )
+
+    raw_items: list[tuple[EmailMessage, TriageRule, list[str]]] = []
+    unmatched_brief: list[dict[str, str]] = []
+    for msg in messages:
+        fail_rec = failures.get(msg.id)
+        if fail_rec and int(fail_rec.get("count", 0)) >= cfg.max_retries:
+            continue
+        matches = evaluate_message(msg, enabled_rules, match_policy=cfg.match_policy)
+        if not matches:
+            if cfg.summary.include_unmatched_overview:
+                unmatched_brief.append(
+                    {
+                        "message_id": msg.id,
+                        "received": msg.received_iso,
+                        "sender": msg.from_header,
+                        "subject": msg.subject,
+                    }
+                )
+            continue
+        for rule, reasons in matches:
+            raw_items.append((msg, rule, reasons))
+
+    # Skip any (msg_id, rule_id) currently claimed in-flight by an overlapping run
+    skipped_in_flight: list[str] = []
+    if raw_items and not args.dry_run:
+        candidate_keys = [_lease_key(m.id, r.id) for m, r, _ in raw_items]
+        claimed_keys, skipped_in_flight = claim_in_flight(
+            root,
+            candidate_keys,
+            run_id=run_id,
+            ttl_seconds=cfg.worker_timeout_seconds + 60,
+        )
+        claimed_set = set(claimed_keys)
+        work_items = [
+            item for item in raw_items if _lease_key(item[0].id, item[1].id) in claimed_set
+        ]
+    else:
+        work_items = raw_items
+
+    matched_msg_ids = {m.id for m, _, _ in work_items}
+
+    # Fast path: dry-run OR zero matches -> write log immediately, no finalize needed
+    if args.dry_run or not work_items:
+        records = [
+            TriagedItemRecord(
+                message_id=msg.id,
+                thread_id=msg.thread_id,
+                rule_id=rule.id,
+                rule_name=rule.name,
+                subject=msg.subject,
+                sender=msg.from_header,
+                received=msg.received_iso,
+                status="dry_run",
+                tagged=False,
+                summary="Dry run — matched rule; Layer-3 executor not launched and Gmail not modified.",
+                match_reasons=reasons,
+            )
+            for msg, rule, reasons in work_items
+        ]
+        skipped_count = len(messages) - len(matched_msg_ids)
+        run_log = RunLogData(
+            run_id=run_id,
+            started_at=started_at,
+            lookback=lookback_str,
+            window_start_label=window_label,
+            scanned_count=len(messages),
+            matched_count=len(matched_msg_ids),
+            succeeded_count=0,
+            failed_count=0,
+            skipped_count=skipped_count,
+            dry_run=bool(args.dry_run),
+            items=records,
+            unmatched_brief=unmatched_brief,
+        )
+        log_file = write_run_log(root, run_log) if (cfg.log_empty_runs or records) else None
+        if not args.dry_run:
+            st["last_run_at"] = started_at.isoformat()
+            st["last_run_log"] = str(log_file) if log_file else None
+            save_state(root, st)
+
+        triaged_headline = (
+            f"{len(matched_msg_ids)} / {len(messages)} emails matched (dry run)"
+            if args.dry_run
+            else f"0 / {len(messages)} emails triaged"
+        )
+        out = {
+            "run_id": run_id,
+            "dry_run": bool(args.dry_run),
+            "needs_finalize": False,
+            "email_triage_root": str(root),
+            "lookback": lookback_str,
+            "window_start": window_label,
+            "triaged_summary": triaged_headline,
+            "scanned": len(messages),
+            "matched": len(matched_msg_ids),
+            "succeeded": 0,
+            "failed": 0,
+            "skipped": skipped_count,
+            "skipped_in_flight": skipped_in_flight,
+            "log_file": str(log_file) if log_file else None,
+            "tasks": [],
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"Run {run_id}: {triaged_headline} (skipped={skipped_count})")
+            if log_file:
+                print(f"Log: {log_file}")
+            if not records:
+                print("No emails matched any enabled triage rules.")
+        return 0
+
+    # Prepare Layer-3 executor tasks + manifest for parallel invoke_subagent dispatch
+    run_dir = state_dir(root) / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    results_dir = state_dir(root) / "results" / run_id
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    tasks_manifest: list[dict[str, Any]] = []
+    for msg, rule, reasons in work_items:
+        task_id = f"{msg.id}_{rule.id}"
+        instruction_text = resolve_instruction_text(root, rule)
+        result_file = results_dir / f"{task_id}.json"
+        prompt_file = run_dir / f"{task_id}.prompt.md"
+        prompt_text = build_worker_prompt(
+            msg=msg,
+            rule=rule,
+            instruction_text=instruction_text,
+            workspace_dir=workspace_dir,
+            result_file=result_file,
+            account=cfg.account,
+        )
+        prompt_file.write_text(prompt_text, encoding="utf-8")
+        short_subj = (msg.subject or "(no subject)").strip()[:48]
+        tasks_manifest.append(
+            {
+                "task_id": task_id,
+                "lease_key": _lease_key(msg.id, rule.id),
+                "message_id": msg.id,
+                "thread_id": msg.thread_id,
+                "rule_id": rule.id,
+                "rule_name": rule.name,
+                "subject": msg.subject,
+                "sender": msg.from_header,
+                "received": msg.received_iso,
+                "match_reasons": reasons,
+                "model": rule.model or cfg.default_model or "inherit",
+                "role": f"Triage [{rule.id}]: {short_subj}",
+                "prompt_file": str(prompt_file),
+                "result_file": str(result_file),
+            }
+        )
+
+    manifest = {
+        "run_id": run_id,
+        "started_at": started_at.isoformat(),
+        "timezone": cfg.summary.timezone,
+        "lookback": lookback_str,
+        "window_start_label": window_label,
+        "workspace_dir": str(workspace_dir),
+        "triaged_label_id": triaged_lid,
+        "scanned_count": len(messages),
+        "matched_count": len(matched_msg_ids),
+        "skipped_count": len(messages) - len(matched_msg_ids),
+        "skipped_in_flight": skipped_in_flight,
+        "unmatched_brief": unmatched_brief,
+        "tasks": tasks_manifest,
+    }
+    manifest_file = run_dir / "manifest.json"
+    manifest_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    out = {
+        "run_id": run_id,
+        "dry_run": False,
+        "needs_finalize": True,
+        "email_triage_root": str(root),
+        "manifest_file": str(manifest_file),
+        "lookback": lookback_str,
+        "window_start": window_label,
+        "scanned": len(messages),
+        "matched": len(matched_msg_ids),
+        "skipped_in_flight": skipped_in_flight,
+        "tasks": tasks_manifest,
+    }
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"Prepared run {run_id}: {len(tasks_manifest)} task(s) across {len(matched_msg_ids)} "
+            f"matched email(s) (scanned={len(messages)})."
+        )
+        for t in tasks_manifest:
+            print(f"  - {t['task_id']} ({t['role']}) -> prompt={t['prompt_file']}")
+    return 0
+
+
+def cmd_finalize(args: argparse.Namespace) -> int:
+    """Layer-3 Step 3: read worker result JSONs, tag agy-triaged, release leases, and write log."""
+    root = resolve_triage_root(args.root)
+    cfg, errors = validate_config(root)
+    if errors or cfg is None:
+        for e in errors:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+
+    manifest_file = state_dir(root) / "runs" / args.run_id / "manifest.json"
+    if not manifest_file.is_file():
+        print(f"Run manifest not found: {manifest_file}", file=sys.stderr)
+        return 1
+
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    worker_map: dict[str, str] = {}
+    if args.worker_map:
+        try:
+            parsed = json.loads(args.worker_map)
+            if isinstance(parsed, dict):
+                worker_map = {str(k): str(v) for k, v in parsed.items() if v}
+        except ValueError as exc:
+            print(f"Invalid --worker-map JSON: {exc}", file=sys.stderr)
+            return 1
+
+    tz = ZoneInfo(manifest.get("timezone") or cfg.summary.timezone)
+    started_at = datetime.datetime.fromisoformat(manifest["started_at"]).astimezone(tz)
+    run_id = str(manifest["run_id"])
+    tasks = manifest.get("tasks") or []
+    rules_by_id = {r.id: r for r in cfg.rules}
+
+    gmail = GmailClient(account=cfg.account)
+    name_to_id, _ = gmail.get_label_maps()
+    triaged_lid = manifest.get("triaged_label_id") or gmail.ensure_label(cfg.triaged_label)
+
+    st = load_state(root)
+    failures = load_failures(root)
+
+    outcomes: list[tuple[dict[str, Any], WorkerResult]] = []
+    for t in tasks:
+        conv_id = worker_map.get(t["task_id"]) or worker_map.get(t["message_id"])
+        res = _read_result_file(Path(t["result_file"]), conversation_id=conv_id)
+        outcomes.append((t, res))
+
+    per_msg_all_ok: dict[str, bool] = {}
+    for t, res in outcomes:
+        mid = t["message_id"]
+        per_msg_all_ok[mid] = per_msg_all_ok.get(mid, True) and (res.status == "success")
+
+    records: list[TriagedItemRecord] = []
+    tagged_msgs: set[str] = set()
+    lease_keys = [t["lease_key"] for t in tasks if t.get("lease_key")]
+
+    try:
+        for t, res in outcomes:
+            mid = t["message_id"]
+            rule = rules_by_id.get(t["rule_id"])
+            tagged = False
+            extra_actions = list(res.actions)
+            if res.status == "success":
+                if rule is not None:
+                    try:
+                        extra_actions.extend(_apply_post_actions(gmail, mid, rule, name_to_id))
+                    except Exception as exc:
+                        extra_actions.append(f"post_action warning: {exc}")
+                if per_msg_all_ok.get(mid) and triaged_lid and mid not in tagged_msgs:
+                    try:
+                        gmail.add_label(mid, triaged_lid)
+                        tagged_msgs.add(mid)
+                        tagged = True
+                        failures.pop(mid, None)
+                    except Exception as exc:
+                        res.status = "failed"
+                        res.error = f"Failed to apply {cfg.triaged_label}: {exc}"
+                elif mid in tagged_msgs:
+                    tagged = True
+            else:
+                rec = failures.get(mid) or {"count": 0}
+                rec["count"] = int(rec.get("count", 0)) + 1
+                rec["last_error"] = res.error or res.summary
+                rec["last_attempt"] = started_at.isoformat()
+                failures[mid] = rec
+                if rec["count"] >= cfg.max_retries and cfg.failed_label:
+                    try:
+                        flid = gmail.ensure_label(cfg.failed_label)
+                        gmail.add_label(mid, flid)
+                    except Exception:
+                        pass
+
+            records.append(
+                TriagedItemRecord(
+                    message_id=mid,
+                    thread_id=t["thread_id"],
+                    rule_id=t["rule_id"],
+                    rule_name=t["rule_name"],
+                    subject=t["subject"],
+                    sender=t["sender"],
+                    received=t["received"],
+                    status=res.status,
+                    tagged=tagged,
+                    summary=res.summary,
+                    actions=extra_actions,
+                    conversation_id=res.conversation_id,
+                    match_reasons=t.get("match_reasons") or [],
+                    follow_up_needed=res.follow_up_needed,
+                    error=res.error,
+                )
+            )
+    finally:
+        release_in_flight(root, lease_keys, run_id=run_id)
+
+    scanned_count = int(manifest.get("scanned_count", 0))
+    matched_count = int(manifest.get("matched_count", 0))
+    skipped_count = int(manifest.get("skipped_count", 0))
+    succeeded_msgs = len(tagged_msgs)
+    failed_items = sum(1 for r in records if r.status in ("failed", "timeout"))
+
+    run_log = RunLogData(
+        run_id=run_id,
+        started_at=started_at,
+        lookback=str(manifest.get("lookback") or cfg.lookback),
+        window_start_label=str(manifest.get("window_start_label") or ""),
+        scanned_count=scanned_count,
+        matched_count=matched_count,
+        succeeded_count=succeeded_msgs,
+        failed_count=failed_items,
+        skipped_count=skipped_count,
+        dry_run=False,
+        items=records,
+        unmatched_brief=manifest.get("unmatched_brief") or [],
+    )
+    log_file = write_run_log(root, run_log)
+
+    st["last_run_at"] = started_at.isoformat()
+    st["last_run_log"] = str(log_file)
+    st["triaged_label_id"] = triaged_lid
+    save_state(root, st)
+    save_failures(root, failures)
+
+    triaged_headline = f"{succeeded_msgs} / {scanned_count} emails triaged"
+    out = {
+        "run_id": run_id,
+        "dry_run": False,
+        "email_triage_root": str(root),
+        "lookback": run_log.lookback,
+        "window_start": run_log.window_start_label,
+        "triaged_summary": triaged_headline,
+        "scanned": scanned_count,
+        "matched": matched_count,
+        "succeeded": succeeded_msgs,
+        "failed": failed_items,
+        "skipped": skipped_count,
+        "log_file": str(log_file),
+        "items": [
+            {
+                "rule_id": r.rule_id,
+                "message_id": r.message_id,
+                "subject": r.subject,
+                "status": r.status,
+                "tagged": r.tagged,
+                "conversation_id": r.conversation_id,
+                "summary": r.summary,
+            }
+            for r in records
+        ],
+    }
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"Run {run_id}: {triaged_headline} "
+            f"(matched={matched_count}, failed={failed_items}, skipped={skipped_count})"
+        )
+        print(f"Log: {log_file}")
+        for r in records:
+            print(f"  - [{r.rule_id}] {r.subject!r} -> {r.status} (tagged={r.tagged}): {r.summary}")
+    return 0
+
+
+async def _run_triage_async(args: argparse.Namespace) -> int:
+    """Standalone CLI run mode: executes matched rules via workspace-bound agentapi."""
+    root = resolve_triage_root(args.root)
+    cfg, errors = validate_config(root)
+    if errors or cfg is None:
+        for e in errors:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+
+    tz = ZoneInfo(cfg.summary.timezone)
+    started_at = datetime.datetime.now(tz)
+    run_id = started_at.strftime("%Y-%m-%d_%H-%M-%S")
+    workspace_dir = (
+        Path(args.workspace).expanduser().resolve() if args.workspace else Path.cwd().resolve()
+    )
+
+    lookback_str = args.lookback or cfg.lookback
+    max_results = args.max or cfg.max_messages_per_run
+    gmail = GmailClient(account=cfg.account)
+    st = load_state(root)
+    failures = load_failures(root)
+
+    evaluate_summary_due(cfg, st, now=started_at, init_baseline_if_missing=True)
+
     triaged_lid: str | None = None
     if not args.dry_run:
         triaged_lid = gmail.ensure_label(cfg.triaged_label)
@@ -363,16 +827,12 @@ async def _run_triage_async(args: argparse.Namespace) -> int:
         include_triaged=False,
     )
 
-    # Collect per-rule matches
-    work_items: list[tuple[EmailMessage, TriageRule, list[str]]] = []
-    matched_msg_ids: set[str] = set()
+    raw_items: list[tuple[EmailMessage, TriageRule, list[str]]] = []
     unmatched_brief: list[dict[str, str]] = []
-
     for msg in messages:
         fail_rec = failures.get(msg.id)
         if fail_rec and int(fail_rec.get("count", 0)) >= cfg.max_retries:
             continue
-
         matches = evaluate_message(msg, enabled_rules, match_policy=cfg.match_policy)
         if not matches:
             if cfg.summary.include_unmatched_overview:
@@ -385,117 +845,136 @@ async def _run_triage_async(args: argparse.Namespace) -> int:
                     }
                 )
             continue
-
-        matched_msg_ids.add(msg.id)
         for rule, reasons in matches:
-            work_items.append((msg, rule, reasons))
+            raw_items.append((msg, rule, reasons))
 
+    claimed_keys: list[str] = []
+    if raw_items and not args.dry_run:
+        candidate_keys = [_lease_key(m.id, r.id) for m, r, _ in raw_items]
+        claimed_keys, _ = claim_in_flight(
+            root,
+            candidate_keys,
+            run_id=run_id,
+            ttl_seconds=cfg.worker_timeout_seconds + 60,
+        )
+        claimed_set = set(claimed_keys)
+        work_items = [
+            item for item in raw_items if _lease_key(item[0].id, item[1].id) in claimed_set
+        ]
+    else:
+        work_items = raw_items
+
+    matched_msg_ids = {m.id for m, _, _ in work_items}
     records: list[TriagedItemRecord] = []
 
-    if args.dry_run:
-        for msg, rule, reasons in work_items:
-            records.append(
-                TriagedItemRecord(
-                    message_id=msg.id,
-                    thread_id=msg.thread_id,
-                    rule_id=rule.id,
-                    rule_name=rule.name,
-                    subject=msg.subject,
-                    sender=msg.from_header,
-                    received=msg.received_iso,
-                    status="dry_run",
-                    tagged=False,
-                    summary="Dry run — matched rule; worker not launched and Gmail not modified.",
-                    match_reasons=reasons,
+    try:
+        if args.dry_run:
+            for msg, rule, reasons in work_items:
+                records.append(
+                    TriagedItemRecord(
+                        message_id=msg.id,
+                        thread_id=msg.thread_id,
+                        rule_id=rule.id,
+                        rule_name=rule.name,
+                        subject=msg.subject,
+                        sender=msg.from_header,
+                        received=msg.received_iso,
+                        status="dry_run",
+                        tagged=False,
+                        summary="Dry run — matched rule; worker not launched and Gmail not modified.",
+                        match_reasons=reasons,
+                    )
                 )
+        elif work_items:
+            runner = AgentApiRunner()
+            sem = asyncio.Semaphore(cfg.max_concurrency)
+
+            async def _execute_one(
+                msg: EmailMessage, rule: TriageRule, reasons: list[str]
+            ) -> tuple[EmailMessage, TriageRule, list[str], WorkerResult]:
+                async with sem:
+                    instruction_text = resolve_instruction_text(root, rule)
+                    result_file = state_dir(root) / "results" / run_id / f"{msg.id}_{rule.id}.json"
+                    res = await runner.execute_rule(
+                        msg=msg,
+                        rule=rule,
+                        instruction_text=instruction_text,
+                        workspace_dir=workspace_dir,
+                        result_file=result_file,
+                        model=rule.model or cfg.default_model,
+                        timeout_seconds=cfg.worker_timeout_seconds,
+                        account=cfg.account,
+                    )
+                    return msg, rule, reasons, res
+
+            outcomes = await asyncio.gather(
+                *(_execute_one(msg, rule, reasons) for msg, rule, reasons in work_items)
             )
-    elif work_items:
-        runner = AgentApiRunner()
-        sem = asyncio.Semaphore(cfg.max_concurrency)
 
-        async def _execute_one(
-            msg: EmailMessage, rule: TriageRule, reasons: list[str]
-        ) -> tuple[EmailMessage, TriageRule, list[str], WorkerResult]:
-            async with sem:
-                instruction_text = resolve_instruction_text(root, rule)
-                result_file = state_dir(root) / "results" / run_id / f"{msg.id}_{rule.id}.json"
-                res = await runner.execute_rule(
-                    msg=msg,
-                    rule=rule,
-                    instruction_text=instruction_text,
-                    workspace_dir=workspace_dir,
-                    result_file=result_file,
-                    model=rule.model or cfg.default_model,
-                    timeout_seconds=cfg.worker_timeout_seconds,
-                    account=cfg.account,
+            per_msg_all_ok: dict[str, bool] = {}
+            for msg, _, _, res in outcomes:
+                per_msg_all_ok[msg.id] = per_msg_all_ok.get(msg.id, True) and (
+                    res.status == "success"
                 )
-                return msg, rule, reasons, res
 
-        outcomes = await asyncio.gather(
-            *(_execute_one(msg, rule, reasons) for msg, rule, reasons in work_items)
-        )
-
-        # Group results per message so agy-triaged is applied only when all matched rules succeed
-        per_msg_all_ok: dict[str, bool] = {}
-        for msg, _, _, res in outcomes:
-            per_msg_all_ok[msg.id] = per_msg_all_ok.get(msg.id, True) and (res.status == "success")
-
-        tagged_msgs: set[str] = set()
-        for msg, rule, reasons, res in outcomes:
-            tagged = False
-            extra_actions = list(res.actions)
-            if res.status == "success":
-                try:
-                    post_notes = _apply_post_actions(gmail, msg.id, rule, name_to_id)
-                    extra_actions.extend(post_notes)
-                except Exception as exc:
-                    extra_actions.append(f"post_action warning: {exc}")
-
-                if per_msg_all_ok.get(msg.id) and triaged_lid and msg.id not in tagged_msgs:
+            tagged_msgs: set[str] = set()
+            for msg, rule, reasons, res in outcomes:
+                tagged = False
+                extra_actions = list(res.actions)
+                if res.status == "success":
                     try:
-                        gmail.add_label(msg.id, triaged_lid)
-                        tagged_msgs.add(msg.id)
-                        tagged = True
-                        failures.pop(msg.id, None)
+                        extra_actions.extend(_apply_post_actions(gmail, msg.id, rule, name_to_id))
                     except Exception as exc:
-                        res.status = "failed"
-                        res.error = f"Failed to apply {cfg.triaged_label}: {exc}"
-                elif msg.id in tagged_msgs:
-                    tagged = True
-            else:
-                rec = failures.get(msg.id) or {"count": 0}
-                rec["count"] = int(rec.get("count", 0)) + 1
-                rec["last_error"] = res.error or res.summary
-                rec["last_attempt"] = started_at.isoformat()
-                failures[msg.id] = rec
-                if rec["count"] >= cfg.max_retries and cfg.failed_label:
-                    try:
-                        flid = gmail.ensure_label(cfg.failed_label)
-                        gmail.add_label(msg.id, flid)
-                    except Exception:
-                        pass
+                        extra_actions.append(f"post_action warning: {exc}")
 
-            records.append(
-                TriagedItemRecord(
-                    message_id=msg.id,
-                    thread_id=msg.thread_id,
-                    rule_id=rule.id,
-                    rule_name=rule.name,
-                    subject=msg.subject,
-                    sender=msg.from_header,
-                    received=msg.received_iso,
-                    status=res.status,
-                    tagged=tagged,
-                    summary=res.summary,
-                    actions=extra_actions,
-                    conversation_id=res.conversation_id,
-                    match_reasons=reasons,
-                    follow_up_needed=res.follow_up_needed,
-                    error=res.error,
+                    if per_msg_all_ok.get(msg.id) and triaged_lid and msg.id not in tagged_msgs:
+                        try:
+                            gmail.add_label(msg.id, triaged_lid)
+                            tagged_msgs.add(msg.id)
+                            tagged = True
+                            failures.pop(msg.id, None)
+                        except Exception as exc:
+                            res.status = "failed"
+                            res.error = f"Failed to apply {cfg.triaged_label}: {exc}"
+                    elif msg.id in tagged_msgs:
+                        tagged = True
+                else:
+                    rec = failures.get(msg.id) or {"count": 0}
+                    rec["count"] = int(rec.get("count", 0)) + 1
+                    rec["last_error"] = res.error or res.summary
+                    rec["last_attempt"] = started_at.isoformat()
+                    failures[msg.id] = rec
+                    if rec["count"] >= cfg.max_retries and cfg.failed_label:
+                        try:
+                            flid = gmail.ensure_label(cfg.failed_label)
+                            gmail.add_label(msg.id, flid)
+                        except Exception:
+                            pass
+
+                records.append(
+                    TriagedItemRecord(
+                        message_id=msg.id,
+                        thread_id=msg.thread_id,
+                        rule_id=rule.id,
+                        rule_name=rule.name,
+                        subject=msg.subject,
+                        sender=msg.from_header,
+                        received=msg.received_iso,
+                        status=res.status,
+                        tagged=tagged,
+                        summary=res.summary,
+                        actions=extra_actions,
+                        conversation_id=res.conversation_id,
+                        match_reasons=reasons,
+                        follow_up_needed=res.follow_up_needed,
+                        error=res.error,
+                    )
                 )
-            )
+    finally:
+        if claimed_keys:
+            release_in_flight(root, claimed_keys, run_id=run_id)
 
-    succeeded = sum(1 for r in records if r.status == "success")
+    succeeded = len({r.message_id for r in records if r.status == "success"})
     failed = sum(1 for r in records if r.status in ("failed", "timeout"))
     skipped = len(messages) - len(matched_msg_ids)
 
@@ -601,9 +1080,7 @@ def cmd_mark_summarized(args: argparse.Namespace) -> int:
     if args.summary_file:
         st["last_summary_file"] = str(Path(args.summary_file).expanduser().resolve())
     save_state(root, st)
-    print(
-        f"Marked summary complete: slot={st['last_summary_slot']}, at={st['last_summary_at']}"
-    )
+    print(f"Marked summary complete: slot={st['last_summary_slot']}, at={st['last_summary_at']}")
     return 0
 
 
@@ -629,7 +1106,7 @@ def cmd_send_summary(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="triage_engine.py",
-        description="Deterministic Gmail triage matching & workspace-aware agentapi execution engine.",
+        description="Deterministic Gmail triage matching & Layer-3 subagent / agentapi execution engine.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -651,7 +1128,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--root", help="EMAIL_TRIAGE_ROOT path")
     p_status.add_argument("--json", action="store_true")
 
-    p_run = sub.add_parser("run", help="Run a triage cycle (fetch, match, execute, tag, log)")
+    p_prep = sub.add_parser(
+        "prepare",
+        help="Match untriaged emails in code and prepare Layer-3 subagent prompt files (writes empty log if 0 matches)",
+    )
+    p_prep.add_argument("--root", help="EMAIL_TRIAGE_ROOT path")
+    p_prep.add_argument("--workspace", help="Workspace root passed into executor prompts")
+    p_prep.add_argument("--lookback", help="Override lookback window (HH:MM:SS)")
+    p_prep.add_argument("--max", type=int, help="Override max_messages_per_run")
+    p_prep.add_argument("--dry-run", action="store_true", help="Match only; do not claim leases or mutate Gmail")
+    p_prep.add_argument("--json", action="store_true")
+
+    p_fin = sub.add_parser(
+        "finalize",
+        help="Finalize a prepared run: read result JSONs, tag agy-triaged, release leases, and write run log",
+    )
+    p_fin.add_argument("--root", help="EMAIL_TRIAGE_ROOT path")
+    p_fin.add_argument("--run-id", required=True, help="Run ID returned by `prepare`")
+    p_fin.add_argument("--worker-map", help="Optional JSON object mapping task_id -> subagent conversationId")
+    p_fin.add_argument("--json", action="store_true")
+
+    p_run = sub.add_parser("run", help="Standalone CLI run via agentapi (fetch, match, execute, tag, log)")
     p_run.add_argument("--root", help="EMAIL_TRIAGE_ROOT path")
     p_run.add_argument("--workspace", help="Workspace root bound to agentapi executors")
     p_run.add_argument("--lookback", help="Override lookback window (HH:MM:SS)")
@@ -699,6 +1196,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_rules_list(args)
     if args.command == "status":
         return cmd_status(args)
+    if args.command == "prepare":
+        return cmd_prepare(args)
+    if args.command == "finalize":
+        return cmd_finalize(args)
     if args.command == "test-rule":
         return cmd_test_rule(args)
     if args.command == "run":

@@ -4,15 +4,16 @@ Rule-based Gmail triage automation for Google Antigravity (`agy`). Designed to r
 
 ## Features
 
-- **Two-tier execution model**:
-  - **Isolated polling & matching subagent (`gmail-triage-runner`)**: Runs with `inheritCustomizations: false` and minimal tools so 30-minute ticks stay fast and lightweight.
-  - **Workspace-aware `agentapi` executors**: Matched emails launch worker conversations bound to your real workspace `projectId`, giving each rule full access to workspace rules, skills, plugins, and files (e.g., updating travel itineraries, adding calendar events, decrypting bank PDFs).
-- **Deterministic code matching**: Supports `from`, `to`, `cc`, `subject` (`title`), `has_attachment`, `attachment_filename`, `has_label`, `exclude_label`, and `body_regex` using regex (`/expr/i`, `regex:...`), glob (`*`, `?`, `glob:...`), or substring matching.
-- **No automatic attachment downloads**: The matching script inspects attachment metadata only; each rule's `agentapi` worker decides whether and how to download attachments.
+- **3-layer subagent hierarchy (zero sidebar clutter)**:
+  - **Layer 1 (Cron / caller)**: Invokes `gmail-triage-runner` with a timestamped role (`Gmail Triage Runner (YYYY-MM-DD HH:MM)`).
+  - **Layer 2 (`gmail-triage-runner`)**: Runs deterministic Python matching (`prepare`), dispatches Layer-3 executors **in parallel** for matched emails, and runs deterministic tagging/logging (`finalize`). Zero-match ticks finish in one step.
+  - **Layer 3 (`gmail-triage-executor`)**: Nested directly under `Gmail Triage Runner` with full workspace context (`inheritCustomizations: true`, `inheritMcp: true`), executing each rule's `instruction` / `instruction_md` (updating workspace docs, decrypting PDFs, replying via Gmail, etc.).
+- **Deterministic code matching & concurrency safety**: Supports `from`, `to`, `cc`, `subject` (`title`), `has_attachment`, `attachment_filename`, `has_label`, `exclude_label`, and `body_regex` using regex (`/expr/i`, `regex:...`), glob (`*`, `?`, `glob:...`), or substring matching, protected by TTL in-flight leases (`.state/in_flight.json`) so overlapping runs never double-process the same email.
+- **No automatic attachment downloads**: The matching script inspects attachment metadata only; each rule's Layer-3 executor decides whether and how to download attachments.
 - **Idempotent labeling & retry protection**: Automatically creates and applies `agy-triaged` only after worker success; skips already-tagged emails; tracks failures up to `max_retries` before tagging `agy-triage-failed`.
-- **Always-on structured logging**: Writes `$EMAIL_TRIAGE_ROOT/logs/YYYY-MM-DD/YYYY-MM-DD_HH-MM-SS.md` on every run (including zero-match runs).
+- **Always-on structured logging**: Writes `$EMAIL_TRIAGE_ROOT/logs/YYYY-MM-DD/YYYY-MM-DD_HH-MM-SS.md` on every run with `X / N emails triaged` (including zero-match runs).
 - **Rule authoring skill (`gmail-triage-rules`)**: Create, edit, validate, and dry-run test rules against recent Gmail messages.
-- **Native completion hook (`hooks.json`)**: Summarizes triage logs on scheduled clock times (default `09:00` and `21:00`, or configurable `interval_hours`), saves a Markdown copy to `summaries/`, and emails the digest via Gmail.
+- **Native completion hook (`hooks.json`)**: Waits until `fullyIdle` is true, then summarizes triage logs on scheduled clock times (default `09:00` and `21:00`, or configurable `interval_hours`), saves a Markdown copy to `summaries/`, and emails the digest via Gmail.
 
 ## Prerequisites
 

@@ -85,6 +85,64 @@ def save_failures(root: Path, failures: dict[str, dict[str, Any]]) -> None:
     _write_json_atomic(state_dir(root) / "failures.json", failures)
 
 
+def load_in_flight(root: Path, *, now_epoch: float | None = None) -> dict[str, dict[str, Any]]:
+    """Return active (non-expired) in-flight message leases keyed by `<msg_id>::<rule_id>`."""
+    raw = _read_json(state_dir(root) / "in_flight.json", {})
+    if not isinstance(raw, dict):
+        return {}
+    now = now_epoch if now_epoch is not None else datetime.datetime.now(datetime.timezone.utc).timestamp()
+    active: dict[str, dict[str, Any]] = {}
+    for key, val in raw.items():
+        if isinstance(val, dict) and float(val.get("expires_at", 0)) > now:
+            active[key] = val
+    return active
+
+
+def save_in_flight(root: Path, leases: dict[str, dict[str, Any]]) -> None:
+    _write_json_atomic(state_dir(root) / "in_flight.json", leases)
+
+
+def claim_in_flight(
+    root: Path,
+    keys: list[str],
+    *,
+    run_id: str,
+    ttl_seconds: int,
+    now_epoch: float | None = None,
+) -> tuple[list[str], list[str]]:
+    """Atomically claim non-overlapping in-flight leases. Returns (claimed, already_active)."""
+    now = now_epoch if now_epoch is not None else datetime.datetime.now(datetime.timezone.utc).timestamp()
+    active = load_in_flight(root, now_epoch=now)
+    claimed: list[str] = []
+    skipped: list[str] = []
+    for k in keys:
+        if k in active:
+            skipped.append(k)
+        else:
+            active[k] = {"run_id": run_id, "claimed_at": now, "expires_at": now + ttl_seconds}
+            claimed.append(k)
+    save_in_flight(root, active)
+    return claimed, skipped
+
+
+def release_in_flight(
+    root: Path,
+    keys: list[str],
+    *,
+    run_id: str | None = None,
+    now_epoch: float | None = None,
+) -> None:
+    active = load_in_flight(root, now_epoch=now_epoch)
+    changed = False
+    for k in keys:
+        entry = active.get(k)
+        if entry is not None and (run_id is None or entry.get("run_id") == run_id):
+            active.pop(k, None)
+            changed = True
+    if changed:
+        save_in_flight(root, active)
+
+
 def log_path_for(root: Path, dt: datetime.datetime) -> Path:
     date_dir = dt.strftime("%Y-%m-%d")
     stamp = dt.strftime("%Y-%m-%d_%H-%M-%S")
