@@ -7,6 +7,7 @@ A collection of custom Google Antigravity (`agy`) plugins, installed locally by 
 | Plugin | Description |
 | :--- | :--- |
 | [`agy-crontabs`](./agy-crontabs/) | Multi-workspace crontab automation daemon sidecar and Web UI for the Antigravity App, supporting Markdown prompts (`instruction_md`), lightweight conversation reuse, and native workspace `.agents/` inheritance. |
+| [`gmail-triage`](./gmail-triage/) | Rule-based Gmail triage automation with deterministic Python matching, workspace-aware `agentapi` rule executors, `agy-triaged` labeling, per-run Markdown logs, and scheduled Gmail digest completion hooks. |
 
 ## Layout
 

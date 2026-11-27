@@ -1,0 +1,23 @@
+{
+  "gmail-triage-summary": {
+    "PostToolUse": [
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B ./hooks/summary_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 -B ./hooks/summary_hook.py",
+        "timeout": 15
+      }
+    ]
+  }
+}

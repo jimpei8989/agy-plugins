@@ -1,0 +1,12 @@
+{
+  "name": "gmail-triage",
+  "displayName": "Gmail Triage",
+  "version": "1.0.0",
+  "description": "Rule-based Gmail triage automation: deterministic Python matching, workspace-aware agentapi rule execution, agy-triaged labeling, per-run Markdown logs, and scheduled Gmail digest completion hooks.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Create a new Gmail triage rule and dry-run it against my recent emails",
+    "Run Gmail triage now and show me the latest triage log",
+    "List my active Gmail triage rules and check the next scheduled summary window"
+  ]
+}
