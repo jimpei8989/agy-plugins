@@ -86,10 +86,11 @@ Each workspace's `crontab.json` defines a `jobs` list:
 | `model` | `string \| null` | `null` | Optional per-job model override. |
 | `conversation_id` | `string \| null` | `null` | Optional explicit conversation UUID pin when resuming an existing thread. |
 
-### Conversation Reuse & Git Hygiene Rules
+### Conversation Reuse, Sidecar Ownership & Git Hygiene Rules
 
-1. **Out-of-tree state**: Auto-created conversation IDs for `reuse_conversation: true` jobs are persisted in `$ANTIGRAVITY_EXECUTABLE_DATA_DIR/state.json` — **never** written into `<workspace>/crontab.json` — so Git repositories remain clean.
-2. **Keep `reuse_conversation: true` jobs lightweight**: Because reused threads accumulate history across ticks and **skip** any overlapping cron tick while a previous turn is still `RUN_STATE_RUNNING`, design `reuse_conversation: true` jobs for fast, incremental checks or brief status deltas. Use `reuse_conversation: false` for heavy or long-running tasks.
+1. **Sidecar-owned conversations**: Scheduled conversations are created via `agentapi new-conversation` inside the target workspace's `projectId`, so they are owned by the `agy-crontabs/scheduler` sidecar (filterable from the Antigravity sidebar) while inheriting `<workspace>/.agents/`. Any stored reused conversation not owned by the sidecar is automatically detected and reset.
+2. **Out-of-tree state**: Auto-created conversation IDs for `reuse_conversation: true` jobs are persisted in `$ANTIGRAVITY_EXECUTABLE_DATA_DIR/state.json` — **never** written into `<workspace>/crontab.json` — so Git repositories remain clean.
+3. **Keep `reuse_conversation: true` jobs lightweight**: Because reused threads accumulate history across ticks and **skip** any overlapping cron tick while a previous turn is still `RUN_STATE_RUNNING`, design `reuse_conversation: true` jobs for fast, incremental checks or brief status deltas. Use `reuse_conversation: false` for heavy or long-running tasks.
 
 ---
 

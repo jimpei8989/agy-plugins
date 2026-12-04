@@ -68,8 +68,10 @@ class FakeLanguageServer:
     def __init__(self, csrf_token: str = "test-csrf"):
         self.csrf_token = csrf_token
         self.created_conversations: list[dict] = []
+        self.updated_conversations: list[dict] = []
         self.created_projects: list[dict] = []
         self.conversations: dict[str, dict] = {}
+        self.source_metadata: dict[str, dict | None] = {}
         self._counter = 0
         self._lock = threading.Lock()
 
@@ -101,9 +103,24 @@ class FakeLanguageServer:
                         outer.conversations[cid] = {
                             "id": cid,
                             "metadata": {"projectId": body.get("projectId")},
+                            "annotations": {"title": body.get("title", "")},
                             "state": {"runState": "RUN_STATE_IDLE"},
                         }
+                        outer.source_metadata[cid] = None
                         self._reply(200, {"conversation": outer.conversations[cid]})
+                        return
+
+                    if self.path.endswith("/UpdateConversation"):
+                        cid = body.get("conversationId", "")
+                        conv = outer.conversations.get(cid)
+                        if not conv:
+                            self._reply(404, {"code": "not_found", "message": "not found"})
+                            return
+                        outer.updated_conversations.append(body)
+                        ann = conv.setdefault("annotations", {})
+                        if isinstance(body.get("annotations"), dict):
+                            ann.update(body["annotations"])
+                        self._reply(200, conv)
                         return
 
                     if self.path.endswith("/GetConversation"):
@@ -113,6 +130,50 @@ class FakeLanguageServer:
                             self._reply(404, {"code": "not_found", "message": "not found"})
                         else:
                             self._reply(200, conv)
+                        return
+
+                    # Internal test-only endpoints used by fake_agentapi.py to simulate real agentapi behavior.
+                    if self.path == "/_test/agentapi/new-conversation":
+                        outer._counter += 1
+                        cid = f"conv-uuid-{outer._counter:04d}"
+                        sidecar_id = body.get("sidecarId")
+                        outer.conversations[cid] = {
+                            "id": cid,
+                            "metadata": {"projectId": body.get("projectId")},
+                            "annotations": {"title": body.get("title", "")},
+                            "state": {"runState": "RUN_STATE_IDLE"},
+                        }
+                        outer.source_metadata[cid] = (
+                            {"sidecar": {"sidecarId": sidecar_id}} if sidecar_id else None
+                        )
+                        self._reply(200, {"response": {"newConversation": {"conversationId": cid}}})
+                        return
+
+                    if self.path == "/_test/agentapi/get-conversation-metadata":
+                        cid = body.get("conversationId", "")
+                        conv = outer.conversations.get(cid)
+                        if not conv:
+                            self._reply(
+                                200,
+                                {
+                                    "response": {},
+                                    "error": f"rpc error: code = NotFound desc = not_found: trajectory not found: {cid}",
+                                },
+                            )
+                            return
+                        self._reply(
+                            200,
+                            {
+                                "response": {
+                                    "conversationMetadata": {
+                                        "metadata": {
+                                            "projectId": (conv.get("metadata") or {}).get("projectId", ""),
+                                            "sourceMetadata": outer.source_metadata.get(cid),
+                                        }
+                                    }
+                                }
+                            },
+                        )
                         return
 
                 self._reply(404, {"message": "unknown rpc"})
@@ -130,6 +191,24 @@ class FakeLanguageServer:
         self._thread = threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self._thread.start()
 
+    def register_conversation(
+        self,
+        cid: str,
+        project_id: str,
+        owner_sidecar_id: str | None = None,
+        run_state: str = "RUN_STATE_IDLE",
+    ) -> None:
+        with self._lock:
+            self.conversations[cid] = {
+                "id": cid,
+                "metadata": {"projectId": project_id},
+                "annotations": {},
+                "state": {"runState": run_state},
+            }
+            self.source_metadata[cid] = (
+                {"sidecar": {"sidecarId": owner_sidecar_id}} if owner_sidecar_id else None
+            )
+
     def close(self) -> None:
         self._httpd.shutdown()
         self._httpd.server_close()
@@ -141,16 +220,46 @@ class SchedulerAndServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.tmp.name)
         self.fake_ls = FakeLanguageServer()
 
-        # Prepare fake agentapi script that records send-message invocations.
+        # Prepare fake agentapi script that mirrors real new-conversation / get-conversation-metadata / send-message.
         self.agentapi_log = self.root / "agentapi_calls.jsonl"
         self.agentapi_script = self.root / "fake_agentapi.py"
         self.agentapi_script.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, os, sys\n"
+            "import json, os, sys, urllib.request\n"
             f"log_path = {str(self.agentapi_log)!r}\n"
+            f"ls_addr = {self.fake_ls.address!r}\n"
+            f"csrf = {self.fake_ls.csrf_token!r}\n"
+            "args = sys.argv[1:]\n"
             "with open(log_path, 'a', encoding='utf-8') as fh:\n"
-            "    fh.write(json.dumps({'args': sys.argv[1:], 'project_id': os.environ.get('ANTIGRAVITY_PROJECT_ID')}) + '\\n')\n"
-            "print(json.dumps({'ok': True}))\n",
+            "    fh.write(json.dumps({'args': args, 'project_id': os.environ.get('ANTIGRAVITY_PROJECT_ID')}) + '\\n')\n"
+            "def post(path, body):\n"
+            "    req = urllib.request.Request(\n"
+            "        f'http://{ls_addr}{path}',\n"
+            "        data=json.dumps(body).encode('utf-8'),\n"
+            "        headers={'Content-Type': 'application/json', 'x-antigravity-csrf-token': csrf},\n"
+            "        method='POST',\n"
+            "    )\n"
+            "    with urllib.request.urlopen(req, timeout=5.0) as resp:\n"
+            "        return json.loads(resp.read().decode('utf-8'))\n"
+            "cmd = args[0] if args else ''\n"
+            "if cmd == 'new-conversation':\n"
+            "    title = ''\n"
+            "    for a in args[1:]:\n"
+            "        if a == '--':\n"
+            "            break\n"
+            "        if a.startswith('--title='):\n"
+            "            title = a.split('=', 1)[1]\n"
+            "    res = post('/_test/agentapi/new-conversation', {\n"
+            "        'projectId': os.environ.get('ANTIGRAVITY_PROJECT_ID', ''),\n"
+            "        'title': title,\n"
+            "        'sidecarId': 'agy-crontabs/scheduler',\n"
+            "    })\n"
+            "    print(json.dumps(res))\n"
+            "elif cmd == 'get-conversation-metadata':\n"
+            "    cid = args[1] if len(args) > 1 else ''\n"
+            "    print(json.dumps(post('/_test/agentapi/get-conversation-metadata', {'conversationId': cid})))\n"
+            "else:\n"
+            "    print(json.dumps({'response': {}}))\n",
             encoding="utf-8",
         )
         os.chmod(self.agentapi_script, 0o755)
@@ -227,6 +336,7 @@ class SchedulerAndServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             csrf_token=self.fake_ls.csrf_token,
             projects_dir=self.projects_dir,
             agentapi_cmd=[sys.executable, str(self.agentapi_script)],
+            sidecar_id="agy-crontabs/scheduler",
             poll_initial_delay=0.01,
             poll_max_delay=0.02,
             poll_timeout=0.5,
@@ -255,7 +365,7 @@ class SchedulerAndServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_fresh_vs_reused_conversation_and_git_clean_crontab(self) -> None:
         crontab_before = self.crontab_path.read_text(encoding="utf-8")
 
-        # 1st run of reuse_conversation=True -> creates conversation in real workspace projectId
+        # 1st run of reuse_conversation=True -> creates sidecar-owned conversation via agentapi new-conversation
         self.scheduler.trigger("main-ws", "lightweight-pulse", trigger="cron")
         await self._wait_jobs()
 
@@ -267,11 +377,23 @@ class SchedulerAndServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(last1["project_id"], "real-workspace-project-id")
         conv1 = last1["conversation_id"]
         self.assertEqual(conv1, "conv-uuid-0001")
+        # Never bypasses agentapi via unowned ConversationService/CreateConversation
+        self.assertEqual(self.fake_ls.created_conversations, [])
+        self.assertEqual(
+            self.fake_ls.source_metadata[conv1],
+            {"sidecar": {"sidecarId": "agy-crontabs/scheduler"}},
+        )
+        # Best-effort tags applied via UpdateConversation
+        self.assertEqual(len(self.fake_ls.updated_conversations), 1)
+        self.assertEqual(
+            self.fake_ls.updated_conversations[0]["annotations"]["tags"],
+            ["agy-crontabs", "main-ws", "lightweight-pulse"],
+        )
 
         # Workspace crontab.json on disk must NOT be modified!
         self.assertEqual(self.crontab_path.read_text(encoding="utf-8"), crontab_before)
 
-        # 2nd run of reuse_conversation=True -> reuses conv-uuid-0001 via agentapi send-message
+        # 2nd run of reuse_conversation=True -> verifies ownership & reuses conv-uuid-0001 via agentapi send-message
         self.scheduler.trigger("main-ws", "lightweight-pulse", trigger="cron")
         await self._wait_jobs()
 
@@ -282,12 +404,18 @@ class SchedulerAndServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(last2["conversation_id"], conv1)
 
         calls = [json.loads(line) for line in self.agentapi_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["project_id"], "real-workspace-project-id")
-        self.assertEqual(calls[0]["args"][0], "send-message")
-        self.assertIn(conv1, calls[0]["args"])
+        new_calls = [c for c in calls if c["args"][0] == "new-conversation"]
+        send_calls = [c for c in calls if c["args"][0] == "send-message"]
+        meta_calls = [c for c in calls if c["args"][0] == "get-conversation-metadata"]
+        self.assertEqual(len(new_calls), 1)
+        self.assertEqual(new_calls[0]["project_id"], "real-workspace-project-id")
+        self.assertIn("--", new_calls[0]["args"])
+        self.assertEqual(len(meta_calls), 1)
+        self.assertEqual(len(send_calls), 1)
+        self.assertEqual(send_calls[0]["project_id"], "real-workspace-project-id")
+        self.assertIn(conv1, send_calls[0]["args"])
 
-        # If user deletes conv-uuid-0001 in App, next run self-heals with a fresh conversation
+        # If user deletes conv-uuid-0001 in App, next run self-heals with a fresh sidecar-owned conversation
         self.fake_ls.conversations.pop(conv1)
         self.scheduler.trigger("main-ws", "lightweight-pulse", trigger="cron")
         await self._wait_jobs()
@@ -297,7 +425,7 @@ class SchedulerAndServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(last3["reused_conversation"])
         self.assertEqual(last3["conversation_id"], "conv-uuid-0002")
 
-        # Fresh job (reuse_conversation=False) always creates a new conversation
+        # Fresh job (reuse_conversation=False) always creates a new sidecar-owned conversation
         self.scheduler.trigger("main-ws", "daily-report", trigger="cron")
         await self._wait_jobs()
         self.scheduler.trigger("main-ws", "daily-report", trigger="cron")
@@ -305,6 +433,151 @@ class SchedulerAndServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         runs = self.scheduler.history.list(workspace="main-ws", job_name="daily-report")
         self.assertEqual(len(runs), 2)
         self.assertNotEqual(runs[0]["conversation_id"], runs[1]["conversation_id"])
+        for run in runs:
+            self.assertEqual(
+                self.fake_ls.source_metadata[run["conversation_id"]],
+                {"sidecar": {"sidecarId": "agy-crontabs/scheduler"}},
+            )
+
+    async def test_unowned_existing_conversation_reset_on_run(self) -> None:
+        # Legacy conversation created without sidecar ownership (sourceMetadata: null)
+        legacy_cid = "legacy-unowned-conv"
+        self.fake_ls.register_conversation(legacy_cid, "real-workspace-project-id", owner_sidecar_id=None)
+        self.scheduler.state.set_conversation(
+            "main-ws",
+            "lightweight-pulse",
+            legacy_cid,
+            workspace_uri=self.ws_dir.as_uri(),
+            project_id="real-workspace-project-id",
+        )
+
+        self.scheduler.trigger("main-ws", "lightweight-pulse", trigger="cron")
+        await self._wait_jobs()
+
+        last = self.scheduler.history.last_for("main-ws", "lightweight-pulse")
+        assert last is not None
+        self.assertEqual(last["status"], "success")
+        self.assertFalse(last["reused_conversation"])
+        self.assertNotEqual(last["conversation_id"], legacy_cid)
+        self.assertIn("Reset conversation", last["message"] or "")
+        self.assertEqual(
+            self.scheduler.state.get_conversation("main-ws", "lightweight-pulse"),
+            last["conversation_id"],
+        )
+        # Ensure send-message was never sent to the legacy unowned conversation
+        calls = [json.loads(line) for line in self.agentapi_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([c for c in calls if c["args"][0] == "send-message"], [])
+
+    async def test_other_sidecar_owned_conversation_reset_on_run(self) -> None:
+        foreign_cid = "foreign-sidecar-conv"
+        self.fake_ls.register_conversation(
+            foreign_cid, "real-workspace-project-id", owner_sidecar_id="other-plugin/worker"
+        )
+        self.scheduler.state.set_conversation(
+            "main-ws",
+            "lightweight-pulse",
+            foreign_cid,
+            workspace_uri=self.ws_dir.as_uri(),
+            project_id="real-workspace-project-id",
+        )
+
+        self.scheduler.trigger("main-ws", "lightweight-pulse", trigger="cron")
+        await self._wait_jobs()
+
+        last = self.scheduler.history.last_for("main-ws", "lightweight-pulse")
+        assert last is not None
+        self.assertEqual(last["status"], "success")
+        self.assertFalse(last["reused_conversation"])
+        self.assertNotEqual(last["conversation_id"], foreign_cid)
+        self.assertIn("other-plugin/worker", last["message"] or "")
+
+    async def test_startup_reconcile_conversation_owners(self) -> None:
+        self.fake_ls.register_conversation("owned-ok", "real-workspace-project-id", owner_sidecar_id="agy-crontabs/scheduler")
+        self.fake_ls.register_conversation("unowned-legacy", "real-workspace-project-id", owner_sidecar_id=None)
+        self.fake_ls.register_conversation("foreign-owned", "real-workspace-project-id", owner_sidecar_id="another/sidecar")
+
+        self.scheduler.state.set_conversation("main-ws", "job-owned", "owned-ok", workspace_uri=self.ws_dir.as_uri())
+        self.scheduler.state.set_conversation("main-ws", "job-legacy", "unowned-legacy", workspace_uri=self.ws_dir.as_uri())
+        self.scheduler.state.set_conversation("main-ws", "job-foreign", "foreign-owned", workspace_uri=self.ws_dir.as_uri())
+        self.scheduler.state.set_conversation("main-ws", "job-missing", "gone-uuid", workspace_uri=self.ws_dir.as_uri())
+
+        resets = await self.scheduler.reconcile_conversation_owners()
+        reset_keys = {r["key"] for r in resets}
+        self.assertEqual(reset_keys, {"main-ws::job-legacy", "main-ws::job-foreign", "main-ws::job-missing"})
+
+        # Only the properly owned conversation remains persisted in state.json
+        self.assertEqual(self.scheduler.state.get_conversation("main-ws", "job-owned"), "owned-ok")
+        self.assertIsNone(self.scheduler.state.get_conversation("main-ws", "job-legacy"))
+        self.assertIsNone(self.scheduler.state.get_conversation("main-ws", "job-foreign"))
+        self.assertIsNone(self.scheduler.state.get_conversation("main-ws", "job-missing"))
+
+    async def test_pinned_unowned_conversation_errors_without_mutating_crontab(self) -> None:
+        unowned_pin = "pinned-unowned-uuid"
+        self.fake_ls.register_conversation(unowned_pin, "real-workspace-project-id", owner_sidecar_id=None)
+        write_json_atomic(
+            self.crontab_path,
+            {
+                "timezone": "Asia/Taipei",
+                "jobs": [
+                    {
+                        "name": "pinned-job",
+                        "cron": "*/15 * * * *",
+                        "reuse_conversation": True,
+                        "conversation_id": unowned_pin,
+                        "instruction_md": "automations/pulse.md",
+                    }
+                ],
+            },
+        )
+        crontab_before = self.crontab_path.read_text(encoding="utf-8")
+        self.scheduler.reload(force=True)
+
+        self.scheduler.trigger("main-ws", "pinned-job", trigger="manual")
+        await self._wait_jobs()
+
+        last = self.scheduler.history.last_for("main-ws", "pinned-job")
+        assert last is not None
+        self.assertEqual(last["status"], "error")
+        self.assertIn("not owned by sidecar", last["error"] or "")
+        self.assertEqual(self.crontab_path.read_text(encoding="utf-8"), crontab_before)
+
+    async def test_prompt_starting_with_dashes_uses_double_dash_separator(self) -> None:
+        (self.ws_dir / "automations" / "fresh.md").write_text("---\nmeta: 1\n---\nRun report.\n", encoding="utf-8")
+        self.scheduler.trigger("main-ws", "daily-report", trigger="manual")
+        await self._wait_jobs()
+
+        last = self.scheduler.history.last_for("main-ws", "daily-report")
+        assert last is not None
+        self.assertEqual(last["status"], "success")
+        calls = [json.loads(line) for line in self.agentapi_log.read_text(encoding="utf-8").splitlines()]
+        new_call = [c for c in calls if c["args"][0] == "new-conversation"][0]
+        sep_idx = new_call["args"].index("--")
+        self.assertTrue(new_call["args"][sep_idx + 1].startswith("---\n"))
+
+    def test_sidecar_id_resolution_from_env(self) -> None:
+        orig = {
+            k: os.environ.get(k)
+            for k in ("ANTIGRAVITY_SIDECAR_ID", "ANTIGRAVITY_SOURCE_METADATA", "ANTIGRAVITY_EXECUTABLE_DATA_DIR")
+        }
+        try:
+            for k in orig:
+                os.environ.pop(k, None)
+            self.assertEqual(AppRunner().sidecar_id, "agy-crontabs/scheduler")
+
+            os.environ["ANTIGRAVITY_EXECUTABLE_DATA_DIR"] = "/tmp/app/sidecar_data/my-plug/my-sidecar/data"
+            self.assertEqual(AppRunner().sidecar_id, "my-plug/my-sidecar")
+
+            os.environ["ANTIGRAVITY_SOURCE_METADATA"] = json.dumps({"sidecar": {"sidecarId": "meta-plug/worker"}})
+            self.assertEqual(AppRunner().sidecar_id, "meta-plug/worker")
+
+            os.environ["ANTIGRAVITY_SIDECAR_ID"] = "explicit-plug/runner"
+            self.assertEqual(AppRunner().sidecar_id, "explicit-plug/runner")
+        finally:
+            for k, v in orig.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
     async def test_skip_when_reused_conversation_busy(self) -> None:
         # Establish initial conversation

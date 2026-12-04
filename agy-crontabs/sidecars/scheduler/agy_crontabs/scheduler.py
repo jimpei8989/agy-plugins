@@ -329,7 +329,12 @@ class Scheduler:
                 model=job.model or self.config.defaults.model,
                 title=f"[cron] {lw.spec.name}/{job.name}",
             )
-            outcome = await self.runner.run(req)
+            on_reset = (
+                (lambda: self.state.clear_conversation(lw.spec.name, job.name))
+                if (job.reuse_conversation and target_conv and not pinned)
+                else None
+            )
+            outcome = await self.runner.run(req, on_reset=on_reset)
 
             if outcome.status == "success" and job.reuse_conversation and outcome.conversation_id and not pinned:
                 self.state.set_conversation(
@@ -391,9 +396,55 @@ class Scheduler:
                 log.error("Failed triggering %s/%s: %s", ws_name, jname, exc)
         return records
 
+    async def reconcile_conversation_owners(self) -> list[dict[str, Any]]:
+        """Inspect stored reused conversations and reset any not owned by this sidecar plugin."""
+        if not self.runner.is_connected():
+            return []
+        resets: list[dict[str, Any]] = []
+        stored = self.state.snapshot()
+        expected = self.runner.sidecar_id
+        for key, entry in stored.items():
+            if key in self._running:
+                continue
+            cid = str((entry or {}).get("conversation_id") or "").strip() if isinstance(entry, dict) else ""
+            if not cid:
+                continue
+            check = await self.runner.get_conversation_owner(cid)
+            reason: str | None = None
+            if check.status == "missing":
+                reason = "missing"
+            elif check.status == "ok" and not self.runner.is_owned_by_plugin(check.owner_sidecar_id):
+                reason = f"owner mismatch ({check.owner_sidecar_id or 'none'} != {expected})"
+            if reason is not None:
+                if self.state.clear_key(key):
+                    ws_name, _, jname = key.partition("::")
+                    log.info(
+                        "Reset stored conversation %s for %s (%s)",
+                        cid,
+                        key,
+                        reason,
+                    )
+                    resets.append(
+                        {
+                            "key": key,
+                            "workspace": ws_name,
+                            "job_name": jname,
+                            "conversation_id": cid,
+                            "owner": check.owner_sidecar_id,
+                            "expected_owner": expected,
+                            "reason": reason,
+                        }
+                    )
+        return resets
+
     async def run_forever(self) -> None:
         self._stop_event = asyncio.Event()
-        log.info("Scheduler started (global config: %s)", self.config_path)
+        log.info("Scheduler started (global config: %s, sidecar: %s)", self.config_path, self.runner.sidecar_id)
+        if self.runner.is_connected():
+            try:
+                await self.reconcile_conversation_owners()
+            except Exception:
+                log.exception("Initial conversation ownership reconciliation failed")
         while not self._stop_event.is_set():
             try:
                 self.tick_once()
@@ -599,6 +650,7 @@ class Scheduler:
 
             return {
                 "plugin": "agy-crontabs",
+                "sidecar_id": self.runner.sidecar_id,
                 "app_ls_connected": self.runner.is_connected(),
                 "host_timezone": host_timezone_name(),
                 "config_path": str(self.config_path),

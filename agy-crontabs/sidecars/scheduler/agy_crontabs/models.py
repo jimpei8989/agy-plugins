@@ -589,8 +589,11 @@ class StateStore:
             self._save()
 
     def clear_conversation(self, workspace_name: str, job_name: str) -> bool:
+        return self.clear_key(job_key(workspace_name, job_name))
+
+    def clear_key(self, key: str) -> bool:
         with self._lock:
-            existed = self._conversations.pop(job_key(workspace_name, job_name), None) is not None
+            existed = self._conversations.pop(key, None) is not None
             if existed:
                 self._save()
             return existed
